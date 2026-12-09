@@ -18,6 +18,66 @@ http {
 }
 ```
 
+#### Smoke test
+
+The [smoke test](smoke_test.py) uses Python 3 and its standard library. Run it
+from a client machine that can reach the HTTPS server. It checks TLS 1.2 and
+TLS 1.3, downloads a file over HTTP/1.1, compares its SHA-256 hash with a local
+copy, observes all three plaintext TLS record sizes, and checks that small
+records return after an idle period. It measures plaintext record lengths using
+`SSL_read`, which [returns at most one TLS record per call](https://docs.openssl.org/3.5/man3/SSL_read/).
+
+1. Create a 1 MiB file on the client machine. Keep this copy for the test:
+
+   ```sh
+   python3 smoke_test.py prepare random.txt
+   ```
+
+2. Copy that **same file** to the nginx document root. For example:
+
+   ```sh
+   scp random.txt user@example.com:/tmp/random.txt
+   # On the server:
+   sudo install -m 0644 /tmp/random.txt /var/www/example.com/random.txt
+   ```
+
+3. Enable the patch on the HTTPS server and use a 16 KiB TLS buffer. Add an
+   exact location for the test file. `sendfile off` matters here: on some
+   builds, the TLS sendfile path bypasses the record sizes set by this patch.
+
+   ```nginx
+   ssl_dyn_rec_enable on;
+   ssl_buffer_size 16k;
+
+   location = /random.txt {
+       sendfile off;
+       limit_except GET { deny all; }
+       try_files $uri =404;
+   }
+   ```
+
+   Check and reload nginx with the commands appropriate for your installation,
+   such as `nginx -t && nginx -s reload`.
+
+4. Run the check from the client machine:
+
+   ```sh
+   python3 smoke_test.py check https://example.com/random.txt random.txt
+   ```
+
+   With the patch defaults, a passing run reports 1,369-byte records, then
+   4,229-byte records, then 16,384-byte records, followed by a successful idle
+   reset. The idle pause defaults to 1.25 seconds, which exceeds the default
+   `ssl_dyn_rec_timeout` of 1 second. Use `--idle-seconds` if your timeout is
+   longer, or `--size-lo`, `--size-hi`, and `--buffer-size` if you changed those
+   settings. Use `--tls 1.2` or `--tls 1.3` to check only one protocol. TLS
+   certificates are verified; use `--cafile` to trust a private test CA.
+
+The test needs a direct 200 response with `Content-Length` and no compression
+or redirect. If it reports only 4 KiB records after the initial stage, check
+that `sendfile off` applies to the test location. Remove the test location and
+file when finished.
+
 #### Optimize latency
 
 By initialy sending small (1 TCP segment) sized records,
