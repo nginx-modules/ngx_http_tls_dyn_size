@@ -1,0 +1,246 @@
+What we do now:
+We use a static record size of 4K. This gives a good balance of latency and
+throughput.
+
+Optimize latency:
+By initialy sending small (1 TCP segment) sized records, we are able to avoid
+HoL blocking of the first byte. This means TTFB is sometime lower by a whole
+RTT.
+
+Optimizing throughput:
+By sending increasingly larger records later in the connection, when HoL is not
+a problem, we reduce the overhead of TLS record (29 bytes per record with
+GCM/CHACHA-POLY).
+
+Logic:
+Start each connection with small records (1369 byte default, change with
+ssl_dyn_rec_size_lo). After a given number of records (40, change with
+ssl_dyn_rec_threshold) start sending larger records (4229, ssl_dyn_rec_size_hi).
+Eventually after the same number of records, start sending the largest records
+(ssl_buffer_size).
+In case the connection idles for a given amount of time (1s,
+ssl_dyn_rec_timeout), the process repeats itself (i.e. begin sending small
+records again).
+
+Upstream source:
+https://github.com/cloudflare/sslconfig/blob/master/patches/nginx__dynamic_tls_records.patch
+
+diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
+index 490c99f..01d20cd 100644
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -2115,6 +2115,7 @@ ngx_ssl_create_connection(ngx_ssl_t *ssl, ngx_connection_t *c, ngx_uint_t flags)
+ 
+     sc->buffer = ((flags & NGX_SSL_BUFFER) != 0);
+     sc->buffer_size = ssl->buffer_size;
++    sc->dyn_rec = ssl->dyn_rec;
+ 
+     sc->session_ctx = ssl->ctx;
+ 
+@@ -3163,6 +3164,36 @@ ngx_ssl_send_chain(ngx_connection_t *c, ngx_chain_t *in, off_t limit)
+ 
+     for ( ;; ) {
+ 
++        /*
++         * Dynamic record resizing: initial records fit into one TCP segment
++         * to avoid head-of-line blocking during TCP slow start. After enough
++         * records have been sent, use larger records to reduce TLS overhead.
++         * An idle connection starts again with small records. A zero timeout
++         * disables dynamic record resizing.
++         */
++        if (c->ssl->dyn_rec.timeout) {
++            if (c->ssl->dyn_rec_last_write == 0
++                || (ngx_msec_int_t) (ngx_current_msec
++                                     - c->ssl->dyn_rec_last_write)
++                   > (ngx_msec_int_t) c->ssl->dyn_rec.timeout)
++            {
++                c->ssl->dyn_rec_records_sent = 0;
++            }
++
++            if (c->ssl->dyn_rec_records_sent > c->ssl->dyn_rec.threshold * 2) {
++                size = c->ssl->buffer_size;
++
++            } else if (c->ssl->dyn_rec_records_sent > c->ssl->dyn_rec.threshold) {
++                size = c->ssl->dyn_rec.size_hi;
++
++            } else {
++                size = c->ssl->dyn_rec.size_lo;
++            }
++
++            /* Keep any data already buffered within the writable range. */
++            buf->end = ngx_max(buf->start + size, buf->last);
++        }
++
+         while (in && buf->last < buf->end && send < limit) {
+             if (in->buf->last_buf || in->buf->flush) {
+                 flush = 1;
+@@ -3346,6 +3377,11 @@ ngx_ssl_write(ngx_connection_t *c, u_char *data, size_t size)
+ 
+     if (n > 0) {
+ 
++        if (c->ssl->dyn_rec.timeout) {
++            c->ssl->dyn_rec_records_sent++;
++            c->ssl->dyn_rec_last_write = ngx_current_msec;
++        }
++
+         if (c->ssl->saved_read_handler) {
+ 
+             if (c->read->handler == ngx_ssl_read_handler) {
+diff --git a/src/event/ngx_event_openssl.h b/src/event/ngx_event_openssl.h
+index 1538cf0..34319bf 100644
+--- a/src/event/ngx_event_openssl.h
++++ b/src/event/ngx_event_openssl.h
+@@ -97,10 +97,19 @@
+ typedef struct ngx_ssl_ocsp_s   ngx_ssl_ocsp_t;
+ 
+ 
++typedef struct {
++    ngx_msec_t                  timeout;
++    ngx_uint_t                  threshold;
++    size_t                      size_lo;
++    size_t                      size_hi;
++} ngx_ssl_dyn_rec_t;
++
++
+ struct ngx_ssl_s {
+     SSL_CTX                    *ctx;
+     ngx_log_t                  *log;
+     size_t                      buffer_size;
++    ngx_ssl_dyn_rec_t           dyn_rec;
+ 
+     ngx_array_t                 certs;
+ 
+@@ -116,6 +125,9 @@ struct ngx_ssl_connection_s {
+     ngx_int_t                   last;
+     ngx_buf_t                  *buf;
+     size_t                      buffer_size;
++    ngx_ssl_dyn_rec_t           dyn_rec;
++    ngx_msec_t                  dyn_rec_last_write;
++    ngx_uint_t                  dyn_rec_records_sent;
+ 
+     ngx_connection_handler_pt   handler;
+ 
+diff --git a/src/http/modules/ngx_http_ssl_module.c b/src/http/modules/ngx_http_ssl_module.c
+index f4cb676..2c5ed79 100644
+--- a/src/http/modules/ngx_http_ssl_module.c
++++ b/src/http/modules/ngx_http_ssl_module.c
+@@ -173,6 +173,41 @@ static ngx_command_t  ngx_http_ssl_commands[] = {
+       offsetof(ngx_http_ssl_srv_conf_t, buffer_size),
+       &ngx_conf_size_nonzero_post },
+ 
++    { ngx_string("ssl_dyn_rec_enable"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
++      ngx_conf_set_flag_slot,
++      NGX_HTTP_SRV_CONF_OFFSET,
++      offsetof(ngx_http_ssl_srv_conf_t, dyn_rec_enable),
++      NULL },
++
++    { ngx_string("ssl_dyn_rec_timeout"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
++      ngx_conf_set_msec_slot,
++      NGX_HTTP_SRV_CONF_OFFSET,
++      offsetof(ngx_http_ssl_srv_conf_t, dyn_rec_timeout),
++      NULL },
++
++    { ngx_string("ssl_dyn_rec_size_lo"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
++      ngx_conf_set_size_slot,
++      NGX_HTTP_SRV_CONF_OFFSET,
++      offsetof(ngx_http_ssl_srv_conf_t, dyn_rec_size_lo),
++      &ngx_conf_size_nonzero_post },
++
++    { ngx_string("ssl_dyn_rec_size_hi"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
++      ngx_conf_set_size_slot,
++      NGX_HTTP_SRV_CONF_OFFSET,
++      offsetof(ngx_http_ssl_srv_conf_t, dyn_rec_size_hi),
++      &ngx_conf_size_nonzero_post },
++
++    { ngx_string("ssl_dyn_rec_threshold"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
++      ngx_conf_set_num_slot,
++      NGX_HTTP_SRV_CONF_OFFSET,
++      offsetof(ngx_http_ssl_srv_conf_t, dyn_rec_threshold),
++      NULL },
++
+     { ngx_string("ssl_verify_client"),
+       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+       ngx_conf_set_enum_slot,
+@@ -655,6 +690,11 @@ ngx_http_ssl_create_srv_conf(ngx_conf_t *cf)
+     sscf->early_data = NGX_CONF_UNSET;
+     sscf->reject_handshake = NGX_CONF_UNSET;
+     sscf->buffer_size = NGX_CONF_UNSET_SIZE;
++    sscf->dyn_rec_enable = NGX_CONF_UNSET;
++    sscf->dyn_rec_timeout = NGX_CONF_UNSET_MSEC;
++    sscf->dyn_rec_size_lo = NGX_CONF_UNSET_SIZE;
++    sscf->dyn_rec_size_hi = NGX_CONF_UNSET_SIZE;
++    sscf->dyn_rec_threshold = NGX_CONF_UNSET_UINT;
+     sscf->verify = NGX_CONF_UNSET_UINT;
+     sscf->verify_depth = NGX_CONF_UNSET_UINT;
+     sscf->certificates = NGX_CONF_UNSET_PTR;
+@@ -702,6 +742,21 @@ ngx_http_ssl_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
+     ngx_conf_merge_size_value(conf->buffer_size, prev->buffer_size,
+                          NGX_SSL_BUFSIZE);
+ 
++    ngx_conf_merge_value(conf->dyn_rec_enable, prev->dyn_rec_enable, 0);
++    ngx_conf_merge_msec_value(conf->dyn_rec_timeout, prev->dyn_rec_timeout,
++                              1000);
++    /*
++     * The low size fits one TCP segment with maximum TLS and IPv6 overhead:
++     * 1369 = 1500 - 40 (IP) - 20 (TCP) - 10 (time) - 61 (TLS overhead).
++     */
++    ngx_conf_merge_size_value(conf->dyn_rec_size_lo, prev->dyn_rec_size_lo,
++                              1369);
++    /* 4229 = (1500 - 40 - 20 - 10) * 3 - 61: three TCP segments. */
++    ngx_conf_merge_size_value(conf->dyn_rec_size_hi, prev->dyn_rec_size_hi,
++                              4229);
++    ngx_conf_merge_uint_value(conf->dyn_rec_threshold,
++                              prev->dyn_rec_threshold, 40);
++
+     ngx_conf_merge_uint_value(conf->verify, prev->verify, 0);
+     ngx_conf_merge_uint_value(conf->verify_depth, prev->verify_depth, 1);
+ 
+@@ -846,6 +901,15 @@ ngx_http_ssl_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
+ 
+     conf->ssl.buffer_size = conf->buffer_size;
+ 
++    if (conf->dyn_rec_enable) {
++        conf->ssl.dyn_rec.timeout = conf->dyn_rec_timeout;
++        conf->ssl.dyn_rec.threshold = conf->dyn_rec_threshold;
++        conf->ssl.dyn_rec.size_lo = ngx_min(conf->dyn_rec_size_lo,
++                                             conf->buffer_size);
++        conf->ssl.dyn_rec.size_hi = ngx_min(conf->dyn_rec_size_hi,
++                                             conf->buffer_size);
++    }
++
+     if (conf->verify) {
+ 
+         if (conf->verify != 3
+diff --git a/src/http/modules/ngx_http_ssl_module.h b/src/http/modules/ngx_http_ssl_module.h
+index a078d44..f3ce9f6 100644
+--- a/src/http/modules/ngx_http_ssl_module.h
++++ b/src/http/modules/ngx_http_ssl_module.h
+@@ -28,6 +28,11 @@ typedef struct {
+     ngx_uint_t                      verify_depth;
+ 
+     size_t                          buffer_size;
++    ngx_flag_t                      dyn_rec_enable;
++    ngx_msec_t                      dyn_rec_timeout;
++    size_t                          dyn_rec_size_lo;
++    size_t                          dyn_rec_size_hi;
++    ngx_uint_t                      dyn_rec_threshold;
+ 
+     ssize_t                         builtin_session_cache;
+ 
+diff --git a/src/http/ngx_http_request.c b/src/http/ngx_http_request.c
+index 4177c4d..e2575c2 100644
+--- a/src/http/ngx_http_request.c
++++ b/src/http/ngx_http_request.c
+@@ -978,6 +978,7 @@ ngx_http_ssl_servername(ngx_ssl_conn_t *ssl_conn, int *ad, void *arg)
+     sscf = ngx_http_get_module_srv_conf(cscf->ctx, ngx_http_ssl_module);
+ 
+     c->ssl->buffer_size = sscf->buffer_size;
++    c->ssl->dyn_rec = sscf->ssl.dyn_rec;
+ 
+     if (sscf->ssl.ctx) {
+         if (SSL_set_SSL_CTX(ssl_conn, sscf->ssl.ctx) == NULL) {
